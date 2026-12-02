@@ -18,6 +18,13 @@
 // within a few ulp up to 7.8e15; beyond that the argument is first folded into
 // (-2pi, 2pi) with fmod, which keeps the result bounded and continuous but
 // loses relative accuracy as the magnitude grows.
+//
+// Everything here is constexpr. sqrt is the one kernel that cannot be written
+// with an intrinsic for constant evaluation, so it falls back to a software
+// version that returns the same bits; see d_sqrt_cx. Constant evaluation always
+// rounds to nearest, whatever the runtime floating point mode is, and MSVC caps
+// the work per translation unit (/constexpr:steps), so a large constexpr table
+// may need that limit raised.
 
 #include <bit>
 #include <cstdint>
@@ -113,14 +120,14 @@ namespace fastmath
 
 		// Kernels are implemented in dependency order further down, these keep
 		// the ordering free.
-		inline double d_exp(double x) noexcept;
-		inline double d_exp2(double x) noexcept;
-		inline double d_expm1(double x) noexcept;
-		inline double d_log(double x) noexcept;
-		inline double d_log2(double x) noexcept;
-		inline double d_log10(double x) noexcept;
-		inline double d_log1p(double x) noexcept;
-		inline double d_pow(double x, double y) noexcept;
+		inline constexpr double d_exp(double x) noexcept;
+		inline constexpr double d_exp2(double x) noexcept;
+		inline constexpr double d_expm1(double x) noexcept;
+		inline constexpr double d_log(double x) noexcept;
+		inline constexpr double d_log2(double x) noexcept;
+		inline constexpr double d_log10(double x) noexcept;
+		inline constexpr double d_log1p(double x) noexcept;
+		inline constexpr double d_pow(double x, double y) noexcept;
 
 		inline constexpr uint64_t k_sign_mask = 0x8000000000000000ull;
 		inline constexpr uint64_t k_exp_mask  = 0x7ff0000000000000ull;
@@ -130,53 +137,53 @@ namespace fastmath
 		// -----------------------------------------------------------------
 		// Bit level primitives.
 		// -----------------------------------------------------------------
-		inline uint64_t d_bits(double x) noexcept
+		inline constexpr uint64_t d_bits(double x) noexcept
 		{
 			return std::bit_cast<uint64_t>(x);
 		}
 
-		inline double d_from_bits(uint64_t b) noexcept
+		inline constexpr double d_from_bits(uint64_t b) noexcept
 		{
 			return std::bit_cast<double>(b);
 		}
 
-		inline double d_abs(double x) noexcept
+		inline constexpr double d_abs(double x) noexcept
 		{
 			return d_from_bits(d_bits(x) & k_abs_mask);
 		}
 
-		inline double d_signbit(double x) noexcept
+		inline constexpr double d_signbit(double x) noexcept
 		{
 			return (d_bits(x) & k_sign_mask) != 0;
 		}
 
-		inline double d_copysign(double x, double y) noexcept
+		inline constexpr double d_copysign(double x, double y) noexcept
 		{
 			return d_from_bits((d_bits(x) & k_abs_mask) | (d_bits(y) & k_sign_mask));
 		}
 
-		inline bool d_isnan(double x) noexcept
+		inline constexpr bool d_isnan(double x) noexcept
 		{
 			return x != x;
 		}
 
-		inline bool d_isinf(double x) noexcept
+		inline constexpr bool d_isinf(double x) noexcept
 		{
 			return (d_bits(x) & k_abs_mask) == k_exp_mask;
 		}
 
-		inline bool d_isfinite(double x) noexcept
+		inline constexpr bool d_isfinite(double x) noexcept
 		{
 			return (d_bits(x) & k_exp_mask) != k_exp_mask;
 		}
 
 		// 2^n for -1022 <= n <= 1023, exact.
-		inline double d_pow2(int n) noexcept
+		inline constexpr double d_pow2(int n) noexcept
 		{
 			return d_from_bits(static_cast<uint64_t>(n + 1023) << 52);
 		}
 
-		inline double d_ldexp(double x, int n) noexcept
+		inline constexpr double d_ldexp(double x, int n) noexcept
 		{
 			if (x == 0.0 || n == 0 || !d_isfinite(x))
 				return x;
@@ -196,7 +203,7 @@ namespace fastmath
 			return x * d_pow2(n);
 		}
 
-		inline double d_frexp(double x, int* exponent) noexcept
+		inline constexpr double d_frexp(double x, int* exponent) noexcept
 		{
 			uint64_t bits = d_bits(x);
 			int e = static_cast<int>((bits >> 52) & 0x7ff);
@@ -227,19 +234,27 @@ namespace fastmath
 		// -----------------------------------------------------------------
 		// Square root.
 		// -----------------------------------------------------------------
-		inline double d_sqrt(double x) noexcept
+		// Software square root for constant evaluation, the SSE intrinsic is
+		// not usable there. Defined below, once two_prod is available.
+		inline constexpr double d_sqrt_cx(double x) noexcept;
+
+		inline constexpr double d_sqrt(double x) noexcept
 		{
+			if (std::is_constant_evaluated())
+				return d_sqrt_cx(x);
 			const __m128d v = _mm_set_sd(x);
 			return _mm_cvtsd_f64(_mm_sqrt_sd(v, v));
 		}
 
-		inline float f_sqrt(float x) noexcept
+		inline constexpr float f_sqrt(float x) noexcept
 		{
+			if (std::is_constant_evaluated())
+				return static_cast<float>(d_sqrt_cx(static_cast<double>(x)));
 			const __m128 v = _mm_set_ss(x);
 			return _mm_cvtss_f32(_mm_sqrt_ss(v));
 		}
 
-		inline double d_rsqrt(double x) noexcept
+		inline constexpr double d_rsqrt(double x) noexcept
 		{
 			return 1.0 / d_sqrt(x);
 		}
@@ -247,7 +262,7 @@ namespace fastmath
 		// -----------------------------------------------------------------
 		// Floating point to integer rounding.
 		// -----------------------------------------------------------------
-		inline double d_trunc(double x) noexcept
+		inline constexpr double d_trunc(double x) noexcept
 		{
 			// |x| >= 2^63 means the value is already integral (or inf/NaN).
 			if (!(d_abs(x) < 9223372036854775808.0))
@@ -255,19 +270,19 @@ namespace fastmath
 			return static_cast<double>(static_cast<int64_t>(x));
 		}
 
-		inline double d_floor(double x) noexcept
+		inline constexpr double d_floor(double x) noexcept
 		{
 			const double t = d_trunc(x);
 			return (t > x) ? t - 1.0 : t;
 		}
 
-		inline double d_ceil(double x) noexcept
+		inline constexpr double d_ceil(double x) noexcept
 		{
 			const double t = d_trunc(x);
 			return (t < x) ? t + 1.0 : t;
 		}
 
-		inline double d_round(double x) noexcept
+		inline constexpr double d_round(double x) noexcept
 		{
 			// Half away from zero, without the 0.49999999999999994 pitfall of
 			// floor(x + 0.5).
@@ -279,7 +294,7 @@ namespace fastmath
 		}
 
 		// Round half to even, honours the current rounding mode.
-		inline double d_rint(double x) noexcept
+		inline constexpr double d_rint(double x) noexcept
 		{
 			// 1.5*2^52 keeps x+magic inside [2^52, 2^53) for |x| < 2^51, the
 			// only binade of doubles whose spacing is exactly 1. With a plain
@@ -292,7 +307,7 @@ namespace fastmath
 			return (t == 0.0) ? d_copysign(0.0, x) : t;
 		}
 
-		inline double d_fract(double x) noexcept
+		inline constexpr double d_fract(double x) noexcept
 		{
 			return x - d_floor(x);
 		}
@@ -300,7 +315,7 @@ namespace fastmath
 		// -----------------------------------------------------------------
 		// Error free transformations.
 		// -----------------------------------------------------------------
-		inline void d_two_prod(double a, double b, double& product, double& error) noexcept
+		inline constexpr void d_two_prod(double a, double b, double& product, double& error) noexcept
 		{
 			// Beyond this magnitude a*2^27 would overflow and the result would
 			// be inf/0 anyway, so the error term is not needed.
@@ -322,7 +337,7 @@ namespace fastmath
 		}
 
 		// Knuth two-sum, exact for any a, b whose sum does not overflow.
-		inline void d_two_sum(double a, double b, double& sum, double& error) noexcept
+		inline constexpr void d_two_sum(double a, double b, double& sum, double& error) noexcept
 		{
 			const double s = a + b;
 			const double bb = s - a;
@@ -330,12 +345,59 @@ namespace fastmath
 			sum = s;
 		}
 
+		// Constant evaluation only (see d_sqrt). Newton from the exponent
+		// halving estimate, then the correctly rounded neighbour is picked with
+		// an exact comparison against the rounding midpoint, so the last bit
+		// matches the SSE square root.
+		inline constexpr double d_sqrt_cx(double x) noexcept
+		{
+			if (d_isnan(x) || d_isinf(x) || x == 0.0)
+				return x;
+			if (x < 0.0)
+				return k_nan;
+
+			// x = xs * 2^(2k) with xs in [0.5, 2), so the loop below can
+			// neither overflow nor go subnormal and the result is only rescaled
+			// by an exact power of two.
+			int e = 0;
+			const double m = d_frexp(x, &e);
+			const double xs = m * ((e & 1) ? 2.0 : 1.0);
+			const int k = e >> 1;
+
+			double y = d_from_bits(0x1ff8000000000000ull + (d_bits(xs) >> 1));
+			for (int i = 0; i < 6; ++i)
+				y = 0.5 * (y + xs / y);
+
+			// Newton leaves y within an ulp. The midpoint to a neighbour is
+			// y +- ulp/2, so its square is y^2 +- y*ulp + ulp^2/4; a square
+			// root can never sit exactly on one, so the sign decides.
+			const double up = d_from_bits(d_bits(y) + 1);
+			const double dn = d_from_bits(d_bits(y) - 1);
+			const double uu = up - y;
+			const double ud = y - dn;
+
+			double p, err, hi, lo;
+			d_two_prod(y, y, p, err);
+
+			d_two_sum(p, y * uu, hi, lo);
+			lo += err + uu * uu * 0.25;
+			if ((xs > hi) || (xs == hi && lo < 0.0))
+				return d_ldexp(up, k);
+
+			d_two_sum(p, -(y * ud), hi, lo);
+			lo += err + ud * ud * 0.25;
+			if ((xs < hi) || (xs == hi && lo > 0.0))
+				return d_ldexp(dn, k);
+
+			return d_ldexp(y, k);
+		}
+
 		// -----------------------------------------------------------------
 		// Remainder. Exact: the divisor is scaled with powers of two only and
 		// every subtraction cancels exactly (the operands stay within a factor
 		// of two), so the result is the true floating point remainder.
 		// -----------------------------------------------------------------
-		inline double d_fmod(double x, double y) noexcept
+		inline constexpr double d_fmod(double x, double y) noexcept
 		{
 			if (d_isnan(x) || d_isnan(y) || d_isinf(x) || y == 0.0)
 				return k_nan;
@@ -371,7 +433,7 @@ namespace fastmath
 			return d_copysign(ax, x);
 		}
 
-		inline double d_mod(double x, double y) noexcept
+		inline constexpr double d_mod(double x, double y) noexcept
 		{
 			if (d_isnan(x) || d_isnan(y) || d_isinf(x) || y == 0.0)
 				return k_nan;
@@ -392,7 +454,7 @@ namespace fastmath
 
 		// r -= k*c, keeping both the rounding error of the product and the
 		// error of the subtraction itself in the (eh, el) accumulator.
-		inline void d_reduce_step(double& r, double& eh, double& el, double k, double c) noexcept
+		inline constexpr void d_reduce_step(double& r, double& eh, double& el, double k, double c) noexcept
 		{
 			double p, e, t, u, v, s;
 			d_two_prod(k, c, p, e);
@@ -406,7 +468,7 @@ namespace fastmath
 			el += v;
 		}
 
-		inline double d_reduce_halfpi(double x, int& quadrant) noexcept
+		inline constexpr double d_reduce_halfpi(double x, int& quadrant) noexcept
 		{
 			if (!(d_abs(x) < k_inf))
 			{
@@ -491,7 +553,7 @@ namespace fastmath
 		}
 
 		// sin(r)/r and cos(r) for |r| <= pi/4, in z = r*r.
-		inline double d_sin_poly(double z) noexcept
+		inline constexpr double d_sin_poly(double z) noexcept
 		{
 			double p = 1.0 / 355687428096000.0;  // 1/17!
 			p = p * z - 1.0 / 1307674368000.0;   // 1/15!
@@ -505,7 +567,7 @@ namespace fastmath
 			return p;
 		}
 
-		inline double d_cos_poly(double z) noexcept
+		inline constexpr double d_cos_poly(double z) noexcept
 		{
 			double p = 1.0 / 20922789888000.0;   // 1/16!
 			p = p * z - 1.0 / 87178291200.0;     // 1/14!
@@ -519,7 +581,7 @@ namespace fastmath
 			return p;
 		}
 
-		inline double d_sin(double x) noexcept
+		inline constexpr double d_sin(double x) noexcept
 		{
 			int q = 0;
 			const double r = d_reduce_halfpi(x, q);
@@ -528,7 +590,7 @@ namespace fastmath
 			return (q & 2) ? -v : v;
 		}
 
-		inline double d_cos(double x) noexcept
+		inline constexpr double d_cos(double x) noexcept
 		{
 			int q = 0;
 			const double r = d_reduce_halfpi(x, q);
@@ -536,7 +598,7 @@ namespace fastmath
 			return (q == 1 || q == 2) ? -v : v;
 		}
 
-		inline void d_sincos(double x, double& s, double& c) noexcept
+		inline constexpr void d_sincos(double x, double& s, double& c) noexcept
 		{
 			int q = 0;
 			const double r = d_reduce_halfpi(x, q);
@@ -552,7 +614,7 @@ namespace fastmath
 			}
 		}
 
-		inline double d_tan(double x) noexcept
+		inline constexpr double d_tan(double x) noexcept
 		{
 			double s, c;
 			d_sincos(x, s, c);
@@ -565,7 +627,7 @@ namespace fastmath
 
 		// (atan(s) - s) / s^3 for |s| <= sqrt(2)-1, minimax fit (deg 11 in z,
 		// max error 1.2e-18 on that interval).
-		inline double d_atan_poly(double s) noexcept
+		inline constexpr double d_atan_poly(double s) noexcept
 		{
 			const double z = s * s;
 			double p = 0.016285756855221028;
@@ -583,7 +645,7 @@ namespace fastmath
 			return s + s * z * p;
 		}
 
-		inline double d_atan(double x) noexcept
+		inline constexpr double d_atan(double x) noexcept
 		{
 			if (d_isnan(x))
 				return x;
@@ -608,7 +670,7 @@ namespace fastmath
 			return negative ? -r : r;
 		}
 
-		inline double d_atan2(double y, double x) noexcept
+		inline constexpr double d_atan2(double y, double x) noexcept
 		{
 			if (d_isnan(x) || d_isnan(y))
 				return k_nan;
@@ -657,7 +719,7 @@ namespace fastmath
 			return ny ? -r : r;
 		}
 
-		inline double d_asin(double x) noexcept
+		inline constexpr double d_asin(double x) noexcept
 		{
 			if (d_isnan(x))
 				return x;
@@ -670,7 +732,7 @@ namespace fastmath
 			return d_atan2(x, d_sqrt((1.0 - x) * (1.0 + x)));
 		}
 
-		inline double d_acos(double x) noexcept
+		inline constexpr double d_acos(double x) noexcept
 		{
 			if (d_isnan(x))
 				return x;
@@ -682,19 +744,19 @@ namespace fastmath
 		// -----------------------------------------------------------------
 		// Hyperbolic functions.
 		// -----------------------------------------------------------------
-		inline double d_sinh(double x) noexcept
+		inline constexpr double d_sinh(double x) noexcept
 		{
 			// expm1 keeps the small argument precision
 			return 0.5 * (d_expm1(x) - d_expm1(-x));
 		}
 
-		inline double d_cosh(double x) noexcept
+		inline constexpr double d_cosh(double x) noexcept
 		{
 			const double e = d_exp(d_abs(x));
 			return 0.5 * (e + 1.0 / e);
 		}
 
-		inline double d_tanh(double x) noexcept
+		inline constexpr double d_tanh(double x) noexcept
 		{
 			if (d_abs(x) > 20.0)
 				return d_signbit(x) ? -1.0 : 1.0;
@@ -702,7 +764,7 @@ namespace fastmath
 			return t / (t + 2.0);
 		}
 
-		inline double d_asinh(double x) noexcept
+		inline constexpr double d_asinh(double x) noexcept
 		{
 			const double ax = d_abs(x);
 			double r;
@@ -723,7 +785,7 @@ namespace fastmath
 			return d_signbit(x) ? -r : r;
 		}
 
-		inline double d_acosh(double x) noexcept
+		inline constexpr double d_acosh(double x) noexcept
 		{
 			if (x < 1.0)
 				return k_nan;
@@ -731,7 +793,7 @@ namespace fastmath
 			return d_log1p((x - 1.0) + d_sqrt((x - 1.0) * (x + 1.0)));
 		}
 
-		inline double d_atanh(double x) noexcept
+		inline constexpr double d_atanh(double x) noexcept
 		{
 			const double ax = d_abs(x);
 			if (ax > 1.0)
@@ -745,7 +807,7 @@ namespace fastmath
 		// -----------------------------------------------------------------
 		// exp(r) for |r| <= ln2/2, exact rational Taylor coefficients.
 		// -----------------------------------------------------------------
-		inline double d_exp_poly(double r) noexcept
+		inline constexpr double d_exp_poly(double r) noexcept
 		{
 			double p = 1.0 / 87178291200.0;      // 1/14!
 			p = p * r + 1.0 / 6227020800.0;      // 1/13!
@@ -765,7 +827,7 @@ namespace fastmath
 			return p;
 		}
 
-		inline double d_exp(double x) noexcept
+		inline constexpr double d_exp(double x) noexcept
 		{
 			if (d_isnan(x))
 				return x;
@@ -781,7 +843,7 @@ namespace fastmath
 			return d_ldexp(d_exp_poly(r), static_cast<int>(n));
 		}
 
-		inline double d_exp2(double x) noexcept
+		inline constexpr double d_exp2(double x) noexcept
 		{
 			if (d_isnan(x))
 				return x;
@@ -796,7 +858,7 @@ namespace fastmath
 			return d_ldexp(d_exp_poly(r), static_cast<int>(n));
 		}
 
-		inline double d_expm1(double x) noexcept
+		inline constexpr double d_expm1(double x) noexcept
 		{
 			if (d_isnan(x))
 				return x;
@@ -848,7 +910,7 @@ namespace fastmath
 		// f/(2+f) as q + ql, for |f| <= 0.42. 2+f is wider than a double when
 		// f > 0, so the bit it loses goes into du and is folded back into the
 		// residual; without it the quotient is off by a whole ulp.
-		inline void d_ratio_dd(double f, double& q, double& ql) noexcept
+		inline constexpr void d_ratio_dd(double f, double& q, double& ql) noexcept
 		{
 			const double u = 2.0 + f;
 			const double du = f - (u - 2.0);
@@ -858,7 +920,7 @@ namespace fastmath
 			ql = (((f - ph) - pl) - q * du) / u;
 		}
 
-		inline void d_atanh2_dd(double q, double ql, double& hi, double& lo) noexcept
+		inline constexpr void d_atanh2_dd(double q, double ql, double& hi, double& lo) noexcept
 		{
 			const double z = q * q;
 			double c = 1.0 / 27.0;
@@ -882,7 +944,7 @@ namespace fastmath
 		// log2(x) as an unevaluated sum hi + lo. pow needs the extra word: one
 		// double would cost |y| ulp of relative error in the exponent, which is
 		// the whole error budget of the result.
-		inline void d_log2_dd(double x, double& hi, double& lo) noexcept
+		inline constexpr void d_log2_dd(double x, double& hi, double& lo) noexcept
 		{
 			int e;
 			double m = d_frexp(x, &e);
@@ -911,7 +973,7 @@ namespace fastmath
 			lo = l + p2;
 		}
 
-		inline double d_log(double x) noexcept
+		inline constexpr double d_log(double x) noexcept
 		{
 			if (d_isnan(x) || x < 0.0)
 				return k_nan;
@@ -927,7 +989,7 @@ namespace fastmath
 			return a + (b + lo * k_ln2);
 		}
 
-		inline double d_log2(double x) noexcept
+		inline constexpr double d_log2(double x) noexcept
 		{
 			if (d_isnan(x) || x < 0.0)
 				return k_nan;
@@ -941,7 +1003,7 @@ namespace fastmath
 			return hi + lo;
 		}
 
-		inline double d_log10(double x) noexcept
+		inline constexpr double d_log10(double x) noexcept
 		{
 			if (d_isnan(x) || x < 0.0)
 				return k_nan;
@@ -957,7 +1019,7 @@ namespace fastmath
 			return a + (b + lo * k_log10_2);
 		}
 
-		inline double d_log1p(double x) noexcept
+		inline constexpr double d_log1p(double x) noexcept
 		{
 			if (d_isnan(x) || x < -1.0)
 				return k_nan;
@@ -983,17 +1045,17 @@ namespace fastmath
 		// -----------------------------------------------------------------
 		// pow, cbrt, hypot.
 		// -----------------------------------------------------------------
-		inline bool d_is_integer(double x) noexcept
+		inline constexpr bool d_is_integer(double x) noexcept
 		{
 			return d_abs(x) < 9007199254740992.0 && d_round(x) == x;
 		}
 
-		inline bool d_is_odd_integer(double x) noexcept
+		inline constexpr bool d_is_odd_integer(double x) noexcept
 		{
 			return d_abs(x) < 9007199254740992.0 && d_round(x) == x && d_fmod(x, 2.0) != 0.0;
 		}
 
-		inline double d_pow(double x, double y) noexcept
+		inline constexpr double d_pow(double x, double y) noexcept
 		{
 			if (y == 0.0)
 				return 1.0;
@@ -1051,7 +1113,7 @@ namespace fastmath
 			const double r = d_exp2(w0) * d_exp2(w1);
 			return negative ? -r : r;
 		}
-		inline double d_cbrt(double x) noexcept
+		inline constexpr double d_cbrt(double x) noexcept
 		{
 			if (x == 0.0 || d_isnan(x) || d_isinf(x))
 				return x;
@@ -1063,7 +1125,7 @@ namespace fastmath
 			return d_signbit(x) ? -y : y;
 		}
 
-		inline double d_hypot(double x, double y) noexcept
+		inline constexpr double d_hypot(double x, double y) noexcept
 		{
 			if (d_isinf(x) || d_isinf(y))
 				return k_inf;
@@ -1100,7 +1162,7 @@ namespace fastmath
 	// Square roots.
 	// ---------------------------------------------------------------------
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> sqrt(T x) noexcept
+	inline constexpr detail::result_t<T> sqrt(T x) noexcept
 	{
 		if constexpr (std::is_same_v<T, float>)
 			return detail::f_sqrt(x);
@@ -1109,19 +1171,19 @@ namespace fastmath
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> rsqrt(T x) noexcept
+	inline constexpr detail::result_t<T> rsqrt(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_rsqrt(static_cast<double>(x)));
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> invsqrt(T x) noexcept
+	inline constexpr detail::result_t<T> invsqrt(T x) noexcept
 	{
 		return rsqrt(x);
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> cbrt(T x) noexcept
+	inline constexpr detail::result_t<T> cbrt(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_cbrt(static_cast<double>(x)));
 	}
@@ -1130,7 +1192,7 @@ namespace fastmath
 	// Sign, absolute value, ordering.
 	// ---------------------------------------------------------------------
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline T abs(T x) noexcept
+	inline constexpr T abs(T x) noexcept
 	{
 		if constexpr (std::is_integral_v<T>)
 		{
@@ -1149,20 +1211,20 @@ namespace fastmath
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> fabs(T x) noexcept
+	inline constexpr detail::result_t<T> fabs(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_abs(static_cast<double>(x)));
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> sign(T x) noexcept
+	inline constexpr detail::result_t<T> sign(T x) noexcept
 	{
 		const double v = static_cast<double>(x);
 		return static_cast<detail::result_t<T>>(static_cast<double>((v > 0.0) - (v < 0.0)));
 	}
 
 	template <typename A, typename B, std::enable_if_t<detail::arithmetic_all_v<A, B>, int> = 0>
-	inline detail::result_t<A, B> copysign(A x, B y) noexcept
+	inline constexpr detail::result_t<A, B> copysign(A x, B y) noexcept
 	{
 		return static_cast<detail::result_t<A, B>>(detail::d_copysign(static_cast<double>(x), static_cast<double>(y)));
 	}
@@ -1203,56 +1265,56 @@ namespace fastmath
 	// Rounding.
 	// ---------------------------------------------------------------------
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> floor(T x) noexcept
+	inline constexpr detail::result_t<T> floor(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_floor(static_cast<double>(x)));
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> ceil(T x) noexcept
+	inline constexpr detail::result_t<T> ceil(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_ceil(static_cast<double>(x)));
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> trunc(T x) noexcept
+	inline constexpr detail::result_t<T> trunc(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_trunc(static_cast<double>(x)));
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> round(T x) noexcept
+	inline constexpr detail::result_t<T> round(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_round(static_cast<double>(x)));
 	}
 
 	// Round half to even, honours the current floating point mode.
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> rint(T x) noexcept
+	inline constexpr detail::result_t<T> rint(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_rint(static_cast<double>(x)));
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> nearbyint(T x) noexcept
+	inline constexpr detail::result_t<T> nearbyint(T x) noexcept
 	{
 		return rint(x);
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> fract(T x) noexcept
+	inline constexpr detail::result_t<T> fract(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_fract(static_cast<double>(x)));
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline long lround(T x) noexcept
+	inline constexpr long lround(T x) noexcept
 	{
 		return static_cast<long>(detail::d_round(static_cast<double>(x)));
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline long long llround(T x) noexcept
+	inline constexpr long long llround(T x) noexcept
 	{
 		return static_cast<long long>(detail::d_round(static_cast<double>(x)));
 	}
@@ -1261,20 +1323,20 @@ namespace fastmath
 	// Remainders.
 	// ---------------------------------------------------------------------
 	template <typename A, typename B, std::enable_if_t<detail::arithmetic_all_v<A, B>, int> = 0>
-	inline detail::result_t<A, B> fmod(A x, B y) noexcept
+	inline constexpr detail::result_t<A, B> fmod(A x, B y) noexcept
 	{
 		return static_cast<detail::result_t<A, B>>(detail::d_fmod(static_cast<double>(x), static_cast<double>(y)));
 	}
 
 	// Euclidean style remainder, the sign follows the divisor.
 	template <typename A, typename B, std::enable_if_t<detail::arithmetic_all_v<A, B>, int> = 0>
-	inline detail::result_t<A, B> mod(A x, B y) noexcept
+	inline constexpr detail::result_t<A, B> mod(A x, B y) noexcept
 	{
 		return static_cast<detail::result_t<A, B>>(detail::d_mod(static_cast<double>(x), static_cast<double>(y)));
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> remainder(T x, T y) noexcept
+	inline constexpr detail::result_t<T> remainder(T x, T y) noexcept
 	{
 		return fmod(x, y);
 	}
@@ -1283,25 +1345,25 @@ namespace fastmath
 	// Exponent manipulation.
 	// ---------------------------------------------------------------------
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> ldexp(T x, int exponent) noexcept
+	inline constexpr detail::result_t<T> ldexp(T x, int exponent) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_ldexp(static_cast<double>(x), exponent));
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> scalbn(T x, int exponent) noexcept
+	inline constexpr detail::result_t<T> scalbn(T x, int exponent) noexcept
 	{
 		return ldexp(x, exponent);
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> frexp(T x, int* exponent) noexcept
+	inline constexpr detail::result_t<T> frexp(T x, int* exponent) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_frexp(static_cast<double>(x), exponent));
 	}
 
 	template <typename T, std::enable_if_t<std::is_floating_point_v<T>, int> = 0>
-	inline T modf(T x, T* integral) noexcept
+	inline constexpr T modf(T x, T* integral) noexcept
 	{
 		if (!detail::d_isfinite(static_cast<double>(x)))
 		{
@@ -1317,55 +1379,55 @@ namespace fastmath
 	// Exponential and logarithmic functions.
 	// ---------------------------------------------------------------------
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> exp(T x) noexcept
+	inline constexpr detail::result_t<T> exp(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_exp(static_cast<double>(x)));
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> exp2(T x) noexcept
+	inline constexpr detail::result_t<T> exp2(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_exp2(static_cast<double>(x)));
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> expm1(T x) noexcept
+	inline constexpr detail::result_t<T> expm1(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_expm1(static_cast<double>(x)));
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> log(T x) noexcept
+	inline constexpr detail::result_t<T> log(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_log(static_cast<double>(x)));
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> log2(T x) noexcept
+	inline constexpr detail::result_t<T> log2(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_log2(static_cast<double>(x)));
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> log10(T x) noexcept
+	inline constexpr detail::result_t<T> log10(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_log10(static_cast<double>(x)));
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> log1p(T x) noexcept
+	inline constexpr detail::result_t<T> log1p(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_log1p(static_cast<double>(x)));
 	}
 
 	template <typename A, typename B, std::enable_if_t<detail::arithmetic_all_v<A, B>, int> = 0>
-	inline detail::result_t<A, B> pow(A x, B y) noexcept
+	inline constexpr detail::result_t<A, B> pow(A x, B y) noexcept
 	{
 		return static_cast<detail::result_t<A, B>>(detail::d_pow(static_cast<double>(x), static_cast<double>(y)));
 	}
 
 	template <typename A, typename B, std::enable_if_t<detail::arithmetic_all_v<A, B>, int> = 0>
-	inline detail::result_t<A, B> hypot(A x, B y) noexcept
+	inline constexpr detail::result_t<A, B> hypot(A x, B y) noexcept
 	{
 		return static_cast<detail::result_t<A, B>>(detail::d_hypot(static_cast<double>(x), static_cast<double>(y)));
 	}
@@ -1374,50 +1436,50 @@ namespace fastmath
 	// Trigonometry.
 	// ---------------------------------------------------------------------
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> sin(T x) noexcept
+	inline constexpr detail::result_t<T> sin(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_sin(static_cast<double>(x)));
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> cos(T x) noexcept
+	inline constexpr detail::result_t<T> cos(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_cos(static_cast<double>(x)));
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> tan(T x) noexcept
+	inline constexpr detail::result_t<T> tan(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_tan(static_cast<double>(x)));
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> asin(T x) noexcept
+	inline constexpr detail::result_t<T> asin(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_asin(static_cast<double>(x)));
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> acos(T x) noexcept
+	inline constexpr detail::result_t<T> acos(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_acos(static_cast<double>(x)));
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> atan(T x) noexcept
+	inline constexpr detail::result_t<T> atan(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_atan(static_cast<double>(x)));
 	}
 
 	template <typename A, typename B, std::enable_if_t<detail::arithmetic_all_v<A, B>, int> = 0>
-	inline detail::result_t<A, B> atan2(A y, B x) noexcept
+	inline constexpr detail::result_t<A, B> atan2(A y, B x) noexcept
 	{
 		return static_cast<detail::result_t<A, B>>(detail::d_atan2(static_cast<double>(y), static_cast<double>(x)));
 	}
 
 	// sin and cos of the same argument share the argument reduction.
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline void sincos(T x, detail::result_t<T>* s, detail::result_t<T>* c) noexcept
+	inline constexpr void sincos(T x, detail::result_t<T>* s, detail::result_t<T>* c) noexcept
 	{
 		using R = detail::result_t<T>;
 		double ds, dc;
@@ -1427,13 +1489,13 @@ namespace fastmath
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> deg2rad(T degrees) noexcept
+	inline constexpr detail::result_t<T> deg2rad(T degrees) noexcept
 	{
 		return static_cast<detail::result_t<T>>(static_cast<double>(degrees) * detail::k_deg_to_rad);
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> rad2deg(T radians) noexcept
+	inline constexpr detail::result_t<T> rad2deg(T radians) noexcept
 	{
 		return static_cast<detail::result_t<T>>(static_cast<double>(radians) * detail::k_rad_to_deg);
 	}
@@ -1441,25 +1503,25 @@ namespace fastmath
 	// Degree variants: the argument is converted once in double precision, the
 	// radian kernel does the work and the inverse variants convert back.
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> degsin(T degrees) noexcept
+	inline constexpr detail::result_t<T> degsin(T degrees) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_sin(static_cast<double>(degrees) * detail::k_deg_to_rad));
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> degcos(T degrees) noexcept
+	inline constexpr detail::result_t<T> degcos(T degrees) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_cos(static_cast<double>(degrees) * detail::k_deg_to_rad));
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> degtan(T degrees) noexcept
+	inline constexpr detail::result_t<T> degtan(T degrees) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_tan(static_cast<double>(degrees) * detail::k_deg_to_rad));
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline void degsincos(T degrees, detail::result_t<T>* s, detail::result_t<T>* c) noexcept
+	inline constexpr void degsincos(T degrees, detail::result_t<T>* s, detail::result_t<T>* c) noexcept
 	{
 		using R = detail::result_t<T>;
 		double ds, dc;
@@ -1469,25 +1531,25 @@ namespace fastmath
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> degasin(T x) noexcept
+	inline constexpr detail::result_t<T> degasin(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_asin(static_cast<double>(x)) * detail::k_rad_to_deg);
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> degacos(T x) noexcept
+	inline constexpr detail::result_t<T> degacos(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_acos(static_cast<double>(x)) * detail::k_rad_to_deg);
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> degatan(T x) noexcept
+	inline constexpr detail::result_t<T> degatan(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_atan(static_cast<double>(x)) * detail::k_rad_to_deg);
 	}
 
 	template <typename A, typename B, std::enable_if_t<detail::arithmetic_all_v<A, B>, int> = 0>
-	inline detail::result_t<A, B> degatan2(A y, B x) noexcept
+	inline constexpr detail::result_t<A, B> degatan2(A y, B x) noexcept
 	{
 		return static_cast<detail::result_t<A, B>>(detail::d_atan2(static_cast<double>(y), static_cast<double>(x)) * detail::k_rad_to_deg);
 	}
@@ -1496,37 +1558,37 @@ namespace fastmath
 	// Hyperbolic functions.
 	// ---------------------------------------------------------------------
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> sinh(T x) noexcept
+	inline constexpr detail::result_t<T> sinh(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_sinh(static_cast<double>(x)));
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> cosh(T x) noexcept
+	inline constexpr detail::result_t<T> cosh(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_cosh(static_cast<double>(x)));
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> tanh(T x) noexcept
+	inline constexpr detail::result_t<T> tanh(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_tanh(static_cast<double>(x)));
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> asinh(T x) noexcept
+	inline constexpr detail::result_t<T> asinh(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_asinh(static_cast<double>(x)));
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> acosh(T x) noexcept
+	inline constexpr detail::result_t<T> acosh(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_acosh(static_cast<double>(x)));
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline detail::result_t<T> atanh(T x) noexcept
+	inline constexpr detail::result_t<T> atanh(T x) noexcept
 	{
 		return static_cast<detail::result_t<T>>(detail::d_atanh(static_cast<double>(x)));
 	}
@@ -1593,7 +1655,7 @@ namespace fastmath
 	// Classification.
 	// ---------------------------------------------------------------------
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline bool isnan(T x) noexcept
+	inline constexpr bool isnan(T x) noexcept
 	{
 		if constexpr (std::is_floating_point_v<T>)
 			return x != x;
@@ -1602,7 +1664,7 @@ namespace fastmath
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline bool isinf(T x) noexcept
+	inline constexpr bool isinf(T x) noexcept
 	{
 		if constexpr (std::is_floating_point_v<T>)
 			return detail::d_isinf(static_cast<double>(x));
@@ -1611,23 +1673,37 @@ namespace fastmath
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline bool isfinite(T x) noexcept
+	inline constexpr bool isfinite(T x) noexcept
 	{
 		return !isnan(x) && !isinf(x);
 	}
 
 	template <typename A, typename B, typename C,
 		std::enable_if_t<detail::arithmetic_all_v<A, B, C>, int> = 0>
-	inline bool is_near(A a, B b, C tolerance) noexcept
+	inline constexpr bool is_near(A a, B b, C tolerance) noexcept
 	{
 		using R = detail::result_t<A, B, C>;
 		return abs(static_cast<R>(a) - static_cast<R>(b)) <= static_cast<R>(tolerance);
 	}
 
 	template <typename T, std::enable_if_t<detail::arithmetic_v<T>, int> = 0>
-	inline bool is_near(T a, T b) noexcept
+	inline constexpr bool is_near(T a, T b) noexcept
 	{
 		return is_near(a, b, epsilon<T>);
 	}
+
+	// ---------------------------------------------------------------------
+	// Compile time self check. Every translation unit that includes the header
+	// evaluates these, which is what keeps the constant evaluated path honest.
+	// ---------------------------------------------------------------------
+	static_assert(detail::d_sqrt(1.0) == 1.0, "fastmath: constant sqrt is off");
+	static_assert(detail::d_sqrt(2.25) == 1.5, "fastmath: constant sqrt is off");
+	static_assert(detail::d_sqrt(1.7976931348623157e308) == 1.3407807929942596e154, "fastmath: constant sqrt lost the last bit");
+	static_assert(detail::d_isnan(detail::d_sqrt(-2.0)), "fastmath: sqrt of a negative is not NaN");
+	static_assert(detail::d_exp(0.0) == 1.0, "fastmath: constant exp is off");
+	static_assert(detail::d_log(1.0) == 0.0, "fastmath: constant log is off");
+	static_assert(detail::d_pow(2.0, 10.0) == 1024.0, "fastmath: constant pow is off");
+	static_assert(detail::d_sin(0.0) == 0.0 && detail::d_cos(0.0) == 1.0, "fastmath: constant trig is off");
+	static_assert(degcos(0.0) == 1.0 && degsin(90.0) == 1.0, "fastmath: constant degree trig is off");
 }
 
